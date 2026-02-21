@@ -79,8 +79,13 @@
                     <div class="space-y-3">
                         <div class="flex gap-2">
                             <button id="localGameBtn" class="flex-1 bg-primary hover:bg-primary/90 text-white py-2 px-4 rounded-lg font-medium btn-hover flex items-center justify-center">
-                                <i class="fa-solid fa-users mr-2"></i>本地对战
+                                <i class="fa-solid fa-users mr-2"></i>双人对战
                             </button>
+                            <button id="aiGameBtn" class="flex-1 bg-primary hover:bg-primary/90 text-white py-2 px-4 rounded-lg font-medium btn-hover flex items-center justify-center">
+                                <i class="fa-solid fa-robot mr-2"></i>人机对战
+                            </button>
+                        </div>
+                        <div class="flex gap-2">
                             <button id="onlineGameBtn" class="flex-1 bg-secondary hover:bg-secondary/90 text-white py-2 px-4 rounded-lg font-medium btn-hover flex items-center justify-center">
                                 <i class="fa-solid fa-globe mr-2"></i>联机对战
                             </button>
@@ -192,8 +197,10 @@
             let gameTime = 0;
             let timerInterval;
             
-            // 联机游戏状态
-            let gameMode = 'local'; // local 或 online
+            // 联机/人机状态
+            let gameMode = 'local'; // local | ai | online
+            const HUMAN_PLAYER = 1;  // 人机对战时的真人（黑棋）
+            const AI_PLAYER = 2;     // 人机对战时的电脑（白棋）
             let socket = null;
             let roomId = null;
             let playerId = null;
@@ -215,6 +222,7 @@
             
             // 联机游戏元素
             const localGameBtn = document.getElementById('localGameBtn');
+            const aiGameBtn = document.getElementById('aiGameBtn');
             const onlineGameBtn = document.getElementById('onlineGameBtn');
             const onlinePanel = document.getElementById('onlinePanel');
             const createRoomBtn = document.getElementById('createRoomBtn');
@@ -383,10 +391,141 @@
                 return true; // 棋盘已满，平局
             }
             
+            // ---------- 人机对战 AI 逻辑 ----------
+            // 在某一方向上统计连子数与两端是否开口
+            function getLineInfo(row, col, dr, dc, player, board) {
+                let count = 1;
+                let r1 = row + dr, c1 = col + dc;
+                while (r1 >= 0 && r1 < BOARD_SIZE && c1 >= 0 && c1 < BOARD_SIZE && board[r1][c1] === player) {
+                    count++;
+                    r1 += dr;
+                    c1 += dc;
+                }
+                const open1 = (r1 >= 0 && r1 < BOARD_SIZE && c1 >= 0 && c1 < BOARD_SIZE && board[r1][c1] === 0);
+                let r2 = row - dr, c2 = col - dc;
+                while (r2 >= 0 && r2 < BOARD_SIZE && c2 >= 0 && c2 < BOARD_SIZE && board[r2][c2] === player) {
+                    count++;
+                    r2 -= dr;
+                    c2 -= dc;
+                }
+                const open2 = (r2 >= 0 && r2 < BOARD_SIZE && c2 >= 0 && c2 < BOARD_SIZE && board[r2][c2] === 0);
+                const openCount = (open1 ? 1 : 0) + (open2 ? 1 : 0);
+                return { count, openCount };
+            }
+            
+            // 根据连子数与开口数得到该方向得分
+            function patternScore(count, openCount) {
+                if (count >= 5) return 100000;
+                if (count === 4) return openCount === 2 ? 8000 : (openCount === 1 ? 500 : 0);
+                if (count === 3) return openCount === 2 ? 600 : (openCount === 1 ? 80 : 0);
+                if (count === 2) return openCount === 2 ? 100 : (openCount === 1 ? 15 : 0);
+                if (count === 1) return openCount >= 1 ? 5 : 0;
+                return 0;
+            }
+            
+            // 评估在 (row,col) 落子对 player 的得分（四个方向之和）
+            function evaluatePoint(row, col, player, board) {
+                board[row][col] = player;
+                let total = 0;
+                const dirs = [[1,0],[0,1],[1,1],[1,-1]];
+                for (const [dr, dc] of dirs) {
+                    const { count, openCount } = getLineInfo(row, col, dr, dc, player, board);
+                    total += patternScore(count, openCount);
+                }
+                board[row][col] = 0;
+                return total;
+            }
+            
+            // 获取 AI 最佳落子位置（白棋为 AI）
+            function getAIMove() {
+                let bestScore = -1;
+                let bestMove = { row: 7, col: 7 };
+                const candidates = [];
+                
+                for (let i = 0; i < BOARD_SIZE; i++) {
+                    for (let j = 0; j < BOARD_SIZE; j++) {
+                        if (gameBoard[i][j] !== 0) continue;
+                        // 只考虑有棋子附近的空位，加快速度并提高质量
+                        if (!hasNeighbor(i, j, 2)) continue;
+                        
+                        const aiScore = evaluatePoint(i, j, AI_PLAYER, gameBoard);
+                        const humanScore = evaluatePoint(i, j, HUMAN_PLAYER, gameBoard);
+                        const score = aiScore + humanScore * 1.1; // 攻防兼顾，略偏防守
+                        
+                        if (score > bestScore) {
+                            bestScore = score;
+                            bestMove = { row: i, col: j };
+                            candidates.length = 0;
+                            candidates.push({ row: i, col: j, score });
+                        } else if (score === bestScore) {
+                            candidates.push({ row: i, col: j, score });
+                        }
+                    }
+                }
+                
+                if (candidates.length > 1) {
+                    const pick = candidates[Math.floor(Math.random() * candidates.length)];
+                    return { row: pick.row, col: pick.col };
+                }
+                return bestScore >= 0 ? bestMove : getFirstEmpty();
+            }
+            
+            function hasNeighbor(row, col, range) {
+                for (let dr = -range; dr <= range; dr++) {
+                    for (let dc = -range; dc <= range; dc++) {
+                        if (dr === 0 && dc === 0) continue;
+                        const r = row + dr, c = col + dc;
+                        if (r >= 0 && r < BOARD_SIZE && c >= 0 && c < BOARD_SIZE && gameBoard[r][c] !== 0) return true;
+                    }
+                }
+                return false;
+            }
+            
+            function getFirstEmpty() {
+                for (let i = 0; i < BOARD_SIZE; i++) {
+                    for (let j = 0; j < BOARD_SIZE; j++) {
+                        if (gameBoard[i][j] === 0) return { row: i, col: j };
+                    }
+                }
+                return { row: 7, col: 7 };
+            }
+            
+            function makeAIMove() {
+                if (!gameActive || currentPlayer !== AI_PLAYER) return;
+                const { row, col } = getAIMove();
+                if (gameBoard[row][col] !== 0) return;
+                
+                gameBoard[row][col] = AI_PLAYER;
+                moveHistory.push({ row, col, player: AI_PLAYER });
+                drawBoard();
+                
+                if (checkWin(row, col, AI_PLAYER)) {
+                    showWinModal(AI_PLAYER);
+                    return;
+                }
+                if (checkDraw()) {
+                    gameActive = false;
+                    stopTimer();
+                    statusText.textContent = '游戏结束 - 平局!';
+                    return;
+                }
+                currentPlayer = HUMAN_PLAYER;
+                updateGameStatus();
+            }
+            
+            function scheduleAIMove() {
+                statusText.textContent = '电脑思考中...';
+                setTimeout(makeAIMove, 400);
+            }
+            
             // 更新游戏状态显示
             function updateGameStatus() {
                 if (gameActive) {
-                    statusText.textContent = `游戏进行中 - ${currentPlayer === 1 ? '黑棋' : '白棋'}回合`;
+                    if (gameMode === 'ai') {
+                        statusText.textContent = currentPlayer === HUMAN_PLAYER ? '你的回合（黑棋）' : '电脑回合（白棋）';
+                    } else {
+                        statusText.textContent = `游戏进行中 - ${currentPlayer === 1 ? '黑棋' : '白棋'}回合`;
+                    }
                     currentPlayerEl.className = `w-6 h-6 rounded-full ${currentPlayer === 1 ? 'bg-black' : 'bg-white border border-gray-300'} mr-2 piece-shadow`;
                     playerText.textContent = currentPlayer === 1 ? '黑棋' : '白棋';
                 }
@@ -489,40 +628,36 @@
                 // 检查坐标是否在棋盘内且为空
                 if (row >= 0 && row < BOARD_SIZE && col >= 0 && col < BOARD_SIZE && gameBoard[row][col] === 0) {
                     if (gameMode === 'local') {
-                        // 本地游戏落子
+                        // 双人本地落子
                         gameBoard[row][col] = currentPlayer;
                         moveHistory.push({row, col, player: currentPlayer});
-                        
-                        // 添加落子动画效果
                         drawBoard();
-                        
-                        // 检查是否胜利
-                        if (checkWin(row, col, currentPlayer)) {
-                            showWinModal(currentPlayer);
-                            return;
-                        }
-                        
-                        // 检查是否平局
-                        if (checkDraw()) {
-                            gameActive = false;
-                            stopTimer();
-                            statusText.textContent = '游戏结束 - 平局!';
-                            return;
-                        }
-                        
-                        // 切换玩家
+                        if (checkWin(row, col, currentPlayer)) { showWinModal(currentPlayer); return; }
+                        if (checkDraw()) { gameActive = false; stopTimer(); statusText.textContent = '游戏结束 - 平局!'; return; }
                         currentPlayer = currentPlayer === 1 ? 2 : 1;
                         updateGameStatus();
+                    } else if (gameMode === 'ai') {
+                        // 人机对战：仅真人（黑棋）可点击落子
+                        if (currentPlayer !== HUMAN_PLAYER) return;
+                        gameBoard[row][col] = HUMAN_PLAYER;
+                        moveHistory.push({row, col, player: HUMAN_PLAYER});
+                        drawBoard();
+                        if (checkWin(row, col, HUMAN_PLAYER)) { showWinModal(HUMAN_PLAYER); return; }
+                        if (checkDraw()) { gameActive = false; stopTimer(); statusText.textContent = '游戏结束 - 平局!'; return; }
+                        currentPlayer = AI_PLAYER;
+                        updateGameStatus();
+                        scheduleAIMove();
                     } else {
-                        // 联机游戏落子
+                        // 联机对战落子
                         sendMove(row, col);
                     }
                 }
             });
             
-            // 鼠标悬停预览效果
+            // 鼠标悬停预览效果（人机模式下仅真人回合显示）
             canvas.addEventListener('mousemove', (e) => {
                 if (!gameActive) return;
+                if (gameMode === 'ai' && currentPlayer !== HUMAN_PLAYER) return;
                 
                 const rect = canvas.getBoundingClientRect();
                 const scaleX = canvas.width / rect.width;
@@ -818,20 +953,22 @@
                     onlinePanel.classList.add('hidden');
                     onlineInfo.classList.add('hidden');
                     roomInfo.classList.add('hidden');
-                    
-                    // 关闭WebSocket连接
                     if (socket) {
                         socket.close();
                         socket = null;
                     }
-                    
-                    // 重置游戏状态
-                    resetGame();
+                }
+                resetGame();
+                if (mode === 'ai') {
+                    statusText.textContent = '人机对战 - 黑棋先行，请落子';
+                } else if (mode === 'local') {
+                    statusText.textContent = '游戏开始! 黑棋先行';
                 }
             }
             
             // 事件监听
             localGameBtn.addEventListener('click', () => switchGameMode('local'));
+            aiGameBtn.addEventListener('click', () => switchGameMode('ai'));
             onlineGameBtn.addEventListener('click', () => switchGameMode('online'));
             createRoomBtn.addEventListener('click', createRoom);
             joinRoomBtn.addEventListener('click', joinRoom);
